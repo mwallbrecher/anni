@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { describe, isHtml, kindOf, loadModel, mergeModel, modelFromText, render, save } from './css.js';
+import { labelsText, mergeLabels } from './labels.js';
 
 export const PORT = Number(process.env.ANNI_PORT) || 4747;
 export const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -36,7 +37,7 @@ const MIME = {
   '.ttf': 'font/ttf',
 };
 
-let session = null; // { file, preview, root, animation }
+let session = null; // { file, preview, root, animation, labels }
 let liveModel = null; // last model the editor sent (may contain unsaved edits)
 let dirty = false;
 let lastWritten = null;
@@ -82,7 +83,7 @@ function unwatch() {
   if (session?.preview) fs.unwatchFile(session.preview);
 }
 
-export function openSession({ file, animation, preview }) {
+export function openSession({ file, animation, preview, labels }) {
   file = path.resolve(file);
   if (!fs.existsSync(file)) throw new Error(`File not found: ${file}`);
   const model = loadModel(file);
@@ -94,8 +95,10 @@ export function openSession({ file, animation, preview }) {
   const root = (preview && commonDir(file, preview)) || path.dirname(file);
   if (preview && path.relative(root, preview).startsWith('..')) preview = null;
 
+  // New labels replace the old ones; without any, the same file keeps the names it had.
+  const names = labels ? mergeLabels([], labels) : session?.file === file ? session.labels : [];
   unwatch();
-  session = { file, preview, root, animation: animation || model.animations[0].name };
+  session = { file, preview, root, animation: animation || model.animations[0].name, labels: names };
   liveModel = null;
   dirty = false;
   fs.watchFile(file, { interval: 400 }, () => {
@@ -128,8 +131,16 @@ export function openSession({ file, animation, preview }) {
     preview,
     animation: session.animation,
     animations: model.animations,
+    labels: session.labels,
     clients: clients.size,
   };
+}
+
+/** Names timeline layers (agent or editor) – anni only, nothing in the files changes. */
+export function setLabels(entries) {
+  session.labels = mergeLabels(session.labels, entries);
+  broadcast('labels', { labels: session.labels });
+  return { labels: session.labels, clients: clients.size };
 }
 
 function sessionPayload() {
@@ -147,6 +158,7 @@ function sessionPayload() {
       cssUrl: model.kind === 'css' ? site(session.file) : null,
       demoUrl: '/demo',
       dirty,
+      labels: session.labels,
     },
     model,
   };
@@ -162,6 +174,7 @@ export function stateText() {
     '',
   ];
   for (const anim of model.animations) lines.push(describe(anim), '');
+  lines.push(labelsText(session.labels));
   return lines.join('\n');
 }
 
@@ -234,6 +247,13 @@ async function handle(req, res) {
   if (route === 'POST /api/select') {
     session.animation = (await readBody(req)).animation;
     return send(res, 200, { ok: true });
+  }
+  if (route === 'POST /api/labels') {
+    try {
+      return send(res, 200, setLabels((await readBody(req)).labels));
+    } catch (e) {
+      return send(res, 400, { error: e.message });
+    }
   }
   if (route === 'POST /api/render') {
     const { model, dirty: isDirty, fv } = await readBody(req);

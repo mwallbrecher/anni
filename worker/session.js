@@ -4,6 +4,7 @@ import { applyModel, describe, kindOf, mergeModel, modelFromText, renderText } f
 import { editorAsset, isEditorAsset, versionOf } from './assets.js';
 import { changeMarkdown, changeSummary, cssChanges, lineDiff } from '../src/changes.js';
 import { EXAMPLE_SESSION } from '../web/example.js';
+import { labelsText, mergeLabels } from '../src/labels.js';
 
 const STYLE_OPEN_RE = /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi;
 export const MIME = {
@@ -276,7 +277,7 @@ export class AnniSession {
       const schema = { ...this.meta.schema, groups: this.meta.schema.groups.map((g) => ({ ...g, controls: g.controls.map((c) => ({ ...c, value: this.meta.values[c.id] ?? c.value })) })) };
       return { files, preview: this.meta.preview, schema, title: this.meta.title, rev: this.meta.rev, owner: this.meta.owner?.name || null };
     }
-    return { files, file: this.meta.file, preview: this.meta.preview, animation: this.meta.animation, rev: this.meta.rev, owner: this.meta.owner?.name || null };
+    return { files, file: this.meta.file, preview: this.meta.preview, animation: this.meta.animation, labels: this.meta.labels, rev: this.meta.rev, owner: this.meta.owner?.name || null };
   }
 
   /** Expiry: every open/save pushes the alarm out; when it fires the session is deleted entirely. The example stays. */
@@ -378,6 +379,7 @@ export class AnniSession {
       '',
     ];
     for (const anim of model.animations) lines.push(describe(anim), '');
+    lines.push(labelsText(this.meta.labels));
     return lines.join('\n');
   }
 
@@ -406,6 +408,7 @@ export class AnniSession {
         rev: this.meta.rev,
         fv: this.meta.fv || 0,
         forkOf: this.meta.forkOf || null,
+        labels: this.meta.labels || [],
       },
       model,
     };
@@ -455,7 +458,7 @@ body { display: grid !important; place-items: center !important; background: tra
     return token ? { ...r, token } : r;
   }
 
-  async openFiles({ files = [], file, preview, animation, schema, title }, access) {
+  async openFiles({ files = [], file, preview, animation, schema, title, labels }, access) {
     const { map, skipped } = AnniSession.intake(files);
     if (preview) preview = preview.replace(/^\.?\//, '');
     if (schema) return { ...(await this.openSchema({ map, preview, schema, title, access })), skipped };
@@ -470,13 +473,15 @@ body { display: grid !important; place-items: center !important; background: tra
     if (!preview && kindOf(file) === 'html') preview = file;
     else if (!preview) preview = Object.keys(map).find((p) => /\.html?$/i.test(p) && map[p].includes(file.split('/').pop())) || null;
     if (preview && !(preview in map)) throw new Error(`Preview page "${preview}" is not among the uploaded files`);
+    // New labels replace the old ones; without any, a session re-opened on the same file keeps the names it had.
+    const names = labels ? mergeLabels([], labels) : this.meta?.file === file ? this.meta.labels : undefined;
     this.files = map;
-    this.meta = { kind: 'css', file, preview, animation: animation || model.animations[0].name, rev: this.meta?.rev || 0, savedAt: null, openedAt: Date.now(), ...access };
+    this.meta = { kind: 'css', file, preview, animation: animation || model.animations[0].name, labels: names, rev: this.meta?.rev || 0, savedAt: null, openedAt: Date.now(), ...access };
     this.live = null;
     this.dirty = false;
     await this.persist();
     this.broadcast('session', { file, animation: this.meta.animation });
-    return { kind: 'css', file, preview, animation: this.meta.animation, animations: model.animations, clients: this.ctx.getWebSockets().length, rev: this.meta.rev, skipped };
+    return { kind: 'css', file, preview, animation: this.meta.animation, animations: model.animations, labels: this.meta.labels || [], clients: this.ctx.getWebSockets().length, rev: this.meta.rev, skipped };
   }
 
   /** A schema session: the agent describes controls (with preview and code wires); anni renders them. */
@@ -504,6 +509,15 @@ body { display: grid !important; place-items: center !important; background: tra
     await this.persist();
     this.broadcast('session', { title: this.meta.title });
     return { kind: 'schema', title: this.meta.title, preview, controls: ids.size, clients: this.ctx.getWebSockets().length, rev: this.meta.rev };
+  }
+
+  /** Names timeline layers (from the agent or the editor): merged into the session's labels, open tabs show them at once. */
+  async setLabels(entries) {
+    if (!this.meta || this.isSchema) throw new Error('Layer labels need an animation session');
+    this.meta.labels = mergeLabels(this.meta.labels, entries);
+    await this.persist();
+    this.broadcast('labels', { labels: this.meta.labels });
+    return { labels: this.meta.labels, clients: this.ctx.getWebSockets().length };
   }
 
   /**
@@ -645,6 +659,7 @@ body { display: grid !important; place-items: center !important; background: tra
         if (this.meta?.owner?.api && !who.isOwner) return json({ error: 'This anni session belongs to someone else (owner token missing or wrong)' }, 403);
         if (route === 'POST /internal/open') return json(await this.open(await request.json()));
         if (route === 'POST /internal/update') return json(await this.updateFiles((await request.json()).files || []));
+        if (route === 'POST /internal/labels') return json(await this.setLabels((await request.json()).labels));
         if (route === 'GET /internal/state') return json({ text: this.closedAt && !this.meta ? 'The user closed this anni session; everything in it was deleted.' : this.stateText(), dirty: this.dirty, hasSession: !!this.meta, closed: !this.meta && !!this.closedAt, rev: this.meta?.rev || 0 });
         if (route === 'GET /internal/wait') {
           const since = Number(url.searchParams.get('since') || 0);
@@ -789,6 +804,11 @@ body { display: grid !important; place-items: center !important; background: tra
         this.meta.animation = (await request.json()).animation;
         await this.persist();
         return json({ ok: true });
+      }
+      // A layer renamed in the editor (double-click): a name in anni only, nothing in the files changes.
+      if (route === 'POST /api/labels') {
+        if (!editor) return json({ error: 'Only the editing tab can rename layers' }, 403);
+        return json(await this.setLabels((await request.json()).labels));
       }
       if (route === 'POST /api/render') {
         const { model, values, dirty, fv } = await request.json();

@@ -4,6 +4,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { describe, kindOf, modelFromText } from '../src/css.js';
+import { LABELS_DESCRIPTION } from '../src/labels.js';
 import { WAIT_DESCRIPTION, waitSeconds } from '../src/wait.js';
 import { versionOf } from './assets.js';
 import { EXAMPLE_ID } from '../web/example.js';
@@ -46,13 +47,13 @@ export const isSessionId = (s) => typeof s === 'string' && /^[a-z0-9]{8,32}$/.te
  * uses. With `auth` a new session gets an owner token (returned once as `token`); updating an owned session
  * needs that token.
  */
-export async function openSession(env, origin, { files = [], file, animation, preview, session, schema, title, auth, ownerName, forkOf, base }, token) {
+export async function openSession(env, origin, { files = [], file, animation, preview, session, schema, title, labels, auth, ownerName, forkOf, base }, token) {
   if (!Array.isArray(files)) throw new Error('files must be an array');
   if (!schema && (!files.length || typeof file !== 'string')) throw new Error('files[] and file are required');
   if (session === EXAMPLE_ID) throw new Error('The shared example session cannot be replaced – open a new session');
   const id = isSessionId(session) ? session : newId();
   const url = sessionUrl(env, origin, id);
-  const r = await call(env, id, '/internal/open', { files, file, animation, preview, schema, title, auth, ownerName, forkOf, base, id, url }, token);
+  const r = await call(env, id, '/internal/open', { files, file, animation, preview, schema, title, labels, auth, ownerName, forkOf, base, id, url }, token);
   return { ...r, session: id, url };
 }
 
@@ -108,6 +109,19 @@ export const presentSchema = z.object({
   groups: z.array(z.object({ label: z.string().optional(), controls: z.array(controlSchema).min(1) })).min(1),
 });
 
+export const labelSchema = z
+  .array(
+    z.object({
+      selector: z.string().optional().describe('CSS selector of the element (e.g. ".dot:nth-child(2)", ".card::before")'),
+      animation: z.string().optional().describe('Name of the @keyframes'),
+      label: z.string().describe('Short readable name, e.g. "Typing dot 2"'),
+    }),
+  )
+  .describe(LABELS_DESCRIPTION);
+
+/** What a labels result tells the agent. */
+export const labelsNote = (r) => `Layer labels set (${r.labels.length} in total)${r.clients ? ' – the open editor shows them now' : ''}. They only name layers in anni; your files are unchanged.`;
+
 const fileSchema = z.object({
   path: z.string().describe('Path relative to the project, e.g. "css/styles.css"'),
   content: z.string().describe('Full text content of the file (or base64 with encoding "base64" for fonts/images)'),
@@ -127,7 +141,8 @@ export function createServer(env, origin) {
         'and small assets it links (other css) so the preview works. Returns a link the user opens in their browser. ' +
         'Afterwards call wait_for_save with the returned session id and token: it returns the edited file when the user saves, and you write it back to disk. ' +
         'When the user asks you to change the animation (add an element, a new @keyframes, other values), change your files and send them with ' +
-        'update_files: the open editor shows them right away and keeps the user’s unsaved edits. Pass `session` and `token` here only to open other files.',
+        'update_files: the open editor shows them right away and keeps the user’s unsaved edits. Pass `session` and `token` here only to open other files. ' +
+        'Pass `labels` too: a readable name for every animated element, so the timeline doesn’t show the user five layers called "span".',
       inputSchema: z.object({
         files: z.array(fileSchema).min(1).describe('The file with the @keyframes and, ideally, the HTML page that uses it plus linked CSS'),
         file: z.string().describe('Path (as given in files) of the file that contains the @keyframes to edit'),
@@ -136,11 +151,12 @@ export function createServer(env, origin) {
         session: z.string().optional().describe('Existing session id to reuse'),
         token: z.string().optional().describe('Owner token of that session (from the first open_animation result)'),
         owner_name: z.string().optional().describe("The user's name, shown to people who ask for access (e.g. from git config user.name)"),
+        labels: labelSchema.optional(),
       }),
     },
-    async ({ files, file, animation, preview, session, token, owner_name }) => {
+    async ({ files, file, animation, preview, session, token, owner_name, labels }) => {
       try {
-        const r = await openSession(env, origin, { files, file, animation, preview, session, auth: true, ownerName: owner_name }, token);
+        const r = await openSession(env, origin, { files, file, animation, preview, session, labels, auth: true, ownerName: owner_name }, token);
         const id = r.session;
         const owner = r.token || token;
         const list = r.animations
@@ -159,6 +175,7 @@ export function createServer(env, origin) {
             'Animations in this file:',
             list,
             '',
+            r.labels?.length ? `Layer labels: ${r.labels.length}.` : 'No layer labels: the timeline names each layer after its element. Name them with set_layer_labels (one readable name per animated element).',
             `Next: call wait_for_save with session "${id}"${owner ? ' and the token' : ''}. When it returns saved=true, write its content to ${r.file} on disk.`,
             'If you change these files meanwhile (the user asks you for more), send them with update_files – the editor shows the change at once.',
           ].join('\n'),
@@ -312,6 +329,29 @@ export function createServer(env, origin) {
     async ({ session, token, files }) => {
       try {
         return text(updateNote(await call(env, session, '/internal/update', { files }, token)));
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    'set_layer_labels',
+    {
+      title: 'Name the timeline layers in anni',
+      description:
+        'Gives the layers on anni’s timeline readable names – only in anni, your files stay as they are. Entries are merged into the session’s ' +
+        'labels (same selector + animation replaces, an empty label removes); the open editor shows them at once. The user can rename layers ' +
+        'too (double-click); get_animation_state lists the current labels.',
+      inputSchema: z.object({
+        session: z.string().describe('Session id from open_animation'),
+        token: z.string().optional().describe('Owner token from open_animation'),
+        labels: labelSchema,
+      }),
+    },
+    async ({ session, token, labels }) => {
+      try {
+        return text(labelsNote(await call(env, session, '/internal/labels', { labels }, token)));
       } catch (e) {
         return fail(e);
       }

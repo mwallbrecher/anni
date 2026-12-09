@@ -399,6 +399,7 @@ iframe { width: 100%; height: 100%; border: 0; display: block; }
 .tl-row.group .tl-label { color: var(--text); font-size: 12px; cursor: pointer; gap: 2px; padding-left: 4px; }
 .tl-row.group .tl-label:hover { background: #242424; }
 .tl-row.group .tl-label .el { overflow: hidden; text-overflow: ellipsis; }
+.tl-row.group .tl-label input.rename { flex: 1; min-width: 0; height: 20px; padding: 0 4px; font: inherit; color: var(--bright); }
 .tl-row.group.current .tl-label { background: #2a2a2a; color: var(--bright); }
 .tl-row.group.current .tl-track { background: rgba(255, 255, 255, 0.015); }
 .tl-row.group.foreign { opacity: 0.55; }

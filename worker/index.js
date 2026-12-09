@@ -155,11 +155,12 @@ export default {
       }
     }
     // The sidecar syncs edits to the uploaded files on disk into the open session.
-    const um = url.pathname.match(/^\/api\/sessions\/([a-z0-9]+)\/update$/);
+    // … and names the timeline layers (set_layer_labels).
+    const um = url.pathname.match(/^\/api\/sessions\/([a-z0-9]+)\/(update|labels)$/);
     if (um && request.method === 'POST') {
       if (!isSessionId(um[1])) return json({ error: 'Bad session id' }, 400);
       try {
-        return json(await call(env, um[1], '/internal/update', await request.json(), ownerToken));
+        return json(await call(env, um[1], `/internal/${um[2]}`, await request.json(), ownerToken));
       } catch (e) {
         return json({ error: e.message }, 400);
       }

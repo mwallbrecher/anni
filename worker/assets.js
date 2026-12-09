@@ -6,7 +6,7 @@
 
 import { seoBody, seoHead, seoTitle } from './seo.js';
 
-const EDITOR_ASSETS = new Set(['/', '/index.html', '/app.js', '/props.js', '/example.js', '/style.css']);
+const EDITOR_ASSETS = new Set(['/', '/index.html', '/app.js', '/props.js', '/scene.js', '/example.js', '/style.css']);
 export const isEditorAsset = (p) => EDITOR_ASSETS.has(p) || p.startsWith('/brand/') || p.startsWith('/fonts/');
 
 export const versionOf = (env) => env.CF_VERSION_METADATA?.id || 'dev';

@@ -2,6 +2,7 @@
 // iframe (same origin), and drives the selected CSS animation with a paused Web Animation.
 
 import { FNS, KNOWN, LENGTH, defaultOf, fmtColor, fmtFns, fmtNum, fmtTokens, parseFns, parseNum, parseTokens, rangeFor, specOf, splitTop, toHex, toRgba } from './props.js';
+import { implicitProps, loopKeyframes, loopStatus } from './scene.js';
 import { ADDITION, ADD_PROMPT, EXAMPLE_CSS, EXAMPLE_ID, EXAMPLE_SESSION, KEYFRAME_META, exampleCssWith, exampleDoc, withAddition } from './example.js';
 
 const $ = (sel) => document.querySelector(sel);
@@ -190,6 +191,7 @@ async function load({ keepTime = false } = {}) {
   $('#mode').hidden = false;
   $('#view').hidden = false;
   S.model = data.model;
+  S.labels = S.session.labels || [];
   S.name = S.model.animations.some((a) => a.name === S.session.animation) ? S.session.animation : S.model.animations[0].name;
   S.saved = S.session.dirty ? '' : snapshot();
   S.dirty = S.session.dirty && S.access?.editor !== false; // a watcher has nothing of its own to save
@@ -3157,10 +3159,13 @@ function overlay() {
         e.stopPropagation();
         const el = pickTarget(e);
         if (el) selectElement(el);
+        else if (S.el) clearElement(); // a click on empty page space deselects
       },
       true,
     );
-    doc.addEventListener('keydown', (e) => e.key === 'Escape' && clearElement());
+    // Picking focuses the preview, so its key presses go to the iframe's document, not to this window:
+    // hand them to the editor's shortcuts (Space, V, Esc, …) unless the user types into a field of the page.
+    doc.addEventListener('keydown', onKey);
     doc.addEventListener('wheel', onPreviewWheel, { passive: false, capture: true });
     doc.documentElement.classList.toggle('anni-pick', S.picking);
     drawOverlay.key = '';
@@ -3201,6 +3206,8 @@ function onPreviewWheel(e) {
   }
 }
 $('#zoom').onclick = resetZoom;
+// A click on the stage around the (zoomed-out or panned) preview deselects too.
+$('.frame-wrap').addEventListener('click', (e) => e.target === e.currentTarget && S.el && clearElement());
 
 function pickTarget(e) {
   const doc = frame.contentDocument;
@@ -3219,6 +3226,7 @@ function setPicking(on) {
   S.hoverEl = null;
   frame.contentDocument?.documentElement.classList.toggle('anni-pick', on);
   if (on) frame.contentWindow?.focus();
+  else if (S.el) clearElement(); // view mode shows the page as it is, without a selection
   renderStageBar();
 }
 
@@ -3953,6 +3961,86 @@ function sceneGroups() {
   return list;
 }
 
+/*
+ * Sync loops: an `infinite` animation shorter than the timeline repeats on its own duration in the browser, so
+ * on the page it drifts away from what the timeline shows. The action rewrites each such animation of this file
+ * to loop on the timeline's length (see scene.js): its rounds play from its delay, then it holds until the loop
+ * starts over. One undoable edit; Save writes it to the CSS.
+ */
+const SYNC_SKIP = { direction: 'plays alternate or reversed', delays: 'its elements start at different times', foreign: 'defined in another file' };
+
+function loopPlan(L = sceneDur()) {
+  const groups = S.groups || [];
+  const todo = [];
+  const skipped = [];
+  for (const a of S.model.animations) {
+    const mine = groups.filter((g) => g.anim && g.name === a.name && g.targets.length);
+    if (!mine.length) continue; // not on the page: nothing loops
+    const st = loopStatus(a.timing, L, mine.map((g) => g.delay));
+    if (st.sync) todo.push(a);
+    else if (SYNC_SKIP[st.reason]) skipped.push(`${a.name} (${SYNC_SKIP[st.reason]})`);
+  }
+  for (const g of groups) {
+    if (g.anim || Number.isFinite(g.iterations) || !g.targets.length) continue;
+    if (loopStatus({ duration: g.duration, delay: g.delay, iterations: 'infinite', direction: 'normal' }, L).sync) skipped.push(`${g.name} (${SYNC_SKIP.foreign})`);
+  }
+  return { todo, skipped: [...new Set(skipped)] };
+}
+
+/**
+ * The element's own values for `props` – what a 0% / 100% keyframe that leaves them out animates from and to.
+ * Read with its animations switched off for a moment (no transition may start meanwhile); the next frame's
+ * syncPreview puts the re-created animations back on the playhead.
+ */
+function ownValues(name, props) {
+  const g = (S.groups || []).find((x) => x.name === name && x.targets.length);
+  const el = g?.targets[0];
+  const out = {};
+  if (!el) return Object.fromEntries(props.map((p) => [p, defaultOf(p)]));
+  const saved = ['animation-name', 'transition'].map((p) => [p, el.style.getPropertyValue(p), el.style.getPropertyPriority(p)]);
+  el.style.setProperty('animation-name', 'none', 'important');
+  el.style.setProperty('transition', 'none', 'important');
+  const cs = getComputedStyle(el, g.pseudo || null); // a pseudo-element's own animation keeps running: its value is a guess
+  for (const p of props) out[p] = (!g.pseudo && cs.getPropertyValue(p).trim()) || defaultOf(p);
+  for (const [p, v, prio] of saved) v ? el.style.setProperty(p, v, prio) : el.style.removeProperty(p);
+  return out;
+}
+
+function syncLoops() {
+  const L = Math.round(sceneDur());
+  const { todo, skipped } = loopPlan(L);
+  if (!todo.length) return;
+  const own = new Map(todo.map((a) => [a.name, ownValues(a.name, implicitProps(a.keyframes))]));
+  change(() => {
+    for (const a of todo) {
+      a.keyframes = loopKeyframes(a.keyframes, a.timing, L, own.get(a.name));
+      a.timing.duration = L;
+      a.timing.delay = 0;
+    }
+    S.sel = null;
+    S.picks = [];
+  });
+  toast(`${todo.length === 1 ? todo[0].name : `${todo.length} animations`} now loop${todo.length === 1 ? 's' : ''} every ${fmtMs(L)}${skipped.length ? ` · not changed: ${skipped.join(', ')}` : ''}`);
+}
+$('#sync-loops').onclick = syncLoops;
+
+/** The Sync loops button: only while something on the page loops out of step with the timeline. */
+function renderSyncButton(L) {
+  const btn = $('#sync-loops');
+  const { todo, skipped } = S.readonly ? { todo: [], skipped: [] } : loopPlan(L);
+  btn.hidden = !todo.length && !skipped.length;
+  btn.disabled = !todo.length;
+  if (btn.hidden) return;
+  if (!todo.length) {
+    btn.title = `Out of step with this ${fmtMs(L)} timeline, but anni can't sync ${skipped.length === 1 ? 'it' : 'them'}: ${skipped.join(', ')}. Give ${skipped.length === 1 ? 'it' : 'each'} a length that fits the loop, or its own @keyframes.`;
+    return;
+  }
+  btn.title =
+    `${todo.map((a) => a.name).join(', ')} repeat${todo.length === 1 ? 's' : ''} on ${todo.length === 1 ? 'its' : 'their'} own length, so on the page ${todo.length === 1 ? 'it drifts' : 'they drift'} away from this timeline. ` +
+    `Sync makes ${todo.length === 1 ? 'it' : 'them'} loop every ${fmtMs(L)}: the rounds that fit play from the delay, then ${todo.length === 1 ? 'it holds' : 'they hold'} until the loop starts over. Save writes it to the CSS.` +
+    (skipped.length ? `\nNot changed: ${skipped.join(', ')}.` : '');
+}
+
 const groupsKey = (groups) => groups.map((g) => `${g.key}:${g.targets.length}:${g.duration}`).join();
 const sceneDur = () => S.sceneDur || 1;
 const sceneEnd = (g) => g.delay + g.duration * (Number.isFinite(g.iterations) && g.iterations > 0 ? g.iterations : 1);
@@ -4117,6 +4205,85 @@ function refreshGroups() {
 }
 
 const groupLabel = (g) => (g.targets[0] ? `${describeEl(g.targets[0])}${g.pseudo}${g.targets.length > 1 ? ` ×${g.targets.length}` : ''}` : '(no element)');
+
+/*
+ * Layer names: S.labels holds { selector?, animation?, label } entries – from the agent (open_animation /
+ * set_layer_labels) or from renaming a layer here. They name layers in anni only; nothing reaches the CSS.
+ * Of the entries matching a layer, one with selector and animation wins over a selector, a selector over an
+ * animation; among equals the later one.
+ */
+function namedLabel(g) {
+  let best = null;
+  let rank = -1;
+  for (const l of S.labels || []) {
+    if (l.animation && l.animation !== g.name) continue;
+    if (l.selector) {
+      const [sel, pseudo] = l.selector.split(/(?=::)/); // ".dot::before" names the pseudo-element's layer
+      if ((pseudo || '') !== g.pseudo) continue;
+      if (!g.targets.some((el) => { try { return el.matches(sel); } catch { return false; } })) continue;
+    }
+    const r = (l.selector ? 2 : 0) + (l.animation ? 1 : 0);
+    if (r >= rank) [best, rank] = [l, r];
+  }
+  return best?.label || null;
+}
+const layerName = (g) => {
+  const named = namedLabel(g);
+  return named ? `${named}${g.targets.length > 1 ? ` ×${g.targets.length}` : ''}` : groupLabel(g);
+};
+
+/** The entry a rename here writes: this animation on this element (its path, so look-alike siblings stay apart). */
+const ownLabelKey = (g) => ({ animation: g.name, ...(g.targets[0] ? { selector: uniquePath(g.targets[0]) + g.pseudo } : {}) });
+const sameLabelKey = (a, b) => (a.animation || '') === (b.animation || '') && (a.selector || '') === (b.selector || '');
+
+let renaming = null; // { key, value }: the layer whose name is being edited
+
+function startRename(g) {
+  if (S.readonly) return;
+  renaming = { key: g.key, value: namedLabel(g) || '' };
+  renderTimeline();
+}
+
+async function commitRename(g) {
+  if (!renaming) return;
+  let label = renaming.value.trim();
+  renaming = null;
+  const key = ownLabelKey(g);
+  const before = S.labels;
+  const others = before.filter((l) => !sameLabelKey(l, key));
+  if (!label && g.targets[0]) {
+    // Cleared while a broader name (e.g. the agent's for all dots) still applies: name it after its element again.
+    S.labels = others;
+    if (namedLabel(g)) label = describeEl(g.targets[0]) + g.pseudo;
+  }
+  const next = label ? [...others, { ...key, label }] : others;
+  S.labels = JSON.stringify(next) === JSON.stringify(before) ? before : next;
+  renderTimeline();
+  if (S.labels === before) return;
+  try {
+    S.labels = (await api('POST', '/api/labels', { labels: [{ ...key, label }] })).labels;
+  } catch (e) {
+    S.labels = before;
+    toast(`Couldn’t rename the layer: ${e.message}`);
+  }
+  renderTimeline();
+}
+
+function renameInput(g) {
+  const input = h('input', { class: 'rename', value: renaming.value, placeholder: groupLabel(g), maxlength: 80, spellcheck: false });
+  input.addEventListener('input', () => renaming && (renaming.value = input.value));
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation(); // Space, V, Delete … are typing here, not shortcuts
+    if (e.key === 'Enter') input.blur();
+    else if (e.key === 'Escape') {
+      renaming = null;
+      renderTimeline();
+    }
+  });
+  input.addEventListener('blur', () => input.isConnected && renaming && commitRename(g)); // a re-render (not the user) removes it silently
+  input.addEventListener('click', (e) => e.stopPropagation());
+  return input;
+}
 
 /** Makes a group the edited one: its animation in the inspector, its element in the picker. */
 function focusGroup(g) {
@@ -4477,7 +4644,10 @@ function groupRow(g, open) {
   const hidden = isHidden(g);
   const eye = h('button', { class: `eye${hidden ? ' off' : ''}`, title: hidden ? 'Show in preview' : 'Hide in preview (Alt+click: show only this)', disabled: !g.targets.length, onclick: (e) => toggleEye(e, g) });
   eye.innerHTML = hidden ? EYE_SHUT : EYE_OPEN;
-  const label = h('div', { class: 'tl-label', title: g.targets[0] ? `${groupLabel(g)} – ${g.name}` : `${g.name} is not running on any element right now`, onclick: () => focusGroup(g) }, eye, fold, h('span', { class: 'el' }, groupLabel(g)));
+  const name = layerName(g);
+  const title = g.targets[0] ? `${name}${name !== groupLabel(g) ? ` (${groupLabel(g)})` : ''} – ${g.name}${S.readonly ? '' : ' · double-click to rename'}` : `${g.name} is not running on any element right now`;
+  const onclick = (e) => (e.detail === 2 && !e.target.closest('button') ? startRename(g) : focusGroup(g)); // the first click re-renders the row, so no dblclick
+  const label = h('div', { class: 'tl-label', title, onclick }, eye, fold, renaming?.key === g.key ? renameInput(g) : h('span', { class: 'el' }, name));
   return h('div', { class: `tl-row group${g.name === S.name ? ' current' : ''}${g.anim ? '' : ' foreign'}${hidden ? ' hidden-el' : ''}` }, label, laneFor(g, null, [...span, ...kfs]));
 }
 
@@ -4506,6 +4676,7 @@ function renderTimeline() {
   const zoomBtn = $('#tl-zoom');
   zoomBtn.hidden = z < 1.01;
   zoomBtn.textContent = `${z < 10 ? z.toFixed(1) : Math.round(z)}× · fit`;
+  renderSyncButton(D);
   const n = groups.filter((g) => g.targets.length).length;
   const rulerRow = h('div', { class: 'tl-row ruler' }, h('div', { class: 'tl-label' }, n ? `${n} element${n > 1 ? 's' : ''}` : 'No elements'), h('div', { class: 'tl-track', onpointerdown: (e) => startScrub(e, ruler) }, ruler));
 
@@ -4519,6 +4690,11 @@ function renderTimeline() {
   }
   const layer = h('div', { class: 'playhead-layer' }, h('div', { class: 'playhead', id: 'playhead' }));
   $('#tracks').replaceChildren(...rows, layer);
+  const input = renaming && $('#tracks input.rename');
+  if (input) {
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  } else renaming = null; // its layer is gone
   updatePlayhead();
 }
 
@@ -4946,14 +5122,15 @@ addEventListener(
   true,
 );
 
-addEventListener('keydown', (e) => {
+addEventListener('keydown', onKey);
+function onKey(e) {
   if (!S.model && !S.schema) return;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 's') {
     e.preventDefault();
     return saveNow();
   }
-  const typing = !!e.target.matches?.('input, select, textarea');
+  const typing = !!e.target.matches?.('input, select, textarea') || !!e.target.isContentEditable;
   if (S.schema) {
     if (mod && !typing && (e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y')) {
       e.preventDefault();
@@ -5031,7 +5208,7 @@ addEventListener('keydown', (e) => {
     resetTimelineView();
     resetZoom();
   }
-});
+}
 
 /**
  * Arrow keys: to the next whole ms (Shift: the next multiple of 10 ms – the grid dragged keyframes snap to),
@@ -5178,6 +5355,11 @@ function listen() {
   events.addEventListener('live', (e) => followLiveState(JSON.parse(e.data || '{}')).catch(() => {}));
   events.addEventListener('closed', () => showLock({ closed: true })); // the owner closed the session
   events.addEventListener('session', () => load());
+  // Layer names changed (the agent named them, or another tab renamed one).
+  events.addEventListener('labels', (e) => {
+    S.labels = JSON.parse(e.data || '{}').labels || [];
+    if (S.model) renderTimeline();
+  });
   // The agent changed the files (a new element, another animation …): show it right away. The server has already
   // moved unsaved edits onto the new text, so nothing is lost.
   events.addEventListener('external-change', (e) => {

@@ -10,6 +10,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { describe, loadModel, usageLine } from './css.js';
+import { LABELS_DESCRIPTION } from './labels.js';
 import { openBrowser } from './server.js';
 import { WAIT_DESCRIPTION, waitSeconds } from './wait.js';
 
@@ -19,6 +20,15 @@ const sessions = new Map(); // id -> { file (abs path), rel, uploaded (text), re
 let lastSession = null;
 
 const text = (t) => ({ content: [{ type: 'text', text: t }] });
+const labelSchema = z
+  .array(
+    z.object({
+      selector: z.string().optional().describe('CSS selector of the element (e.g. ".dot:nth-child(2)", ".card::before")'),
+      animation: z.string().optional().describe('Name of the @keyframes'),
+      label: z.string().describe('Short readable name, e.g. "Typing dot 2"'),
+    }),
+  )
+  .describe(LABELS_DESCRIPTION);
 const fail = (e) => ({ ...text(`Error: ${e.message}`), isError: true });
 
 // MCP clients drop a request after 60 s. A wait asks anni for at most WAIT_MAX_S (50 s), so 55 s leaves room for the
@@ -178,13 +188,15 @@ server.registerTool(
       'Afterwards call wait_for_save: it writes the edited file back to disk when the user saves and returns a short diff. ' +
       'While the session is open, edits you make to these files on disk (the user asks for a new element or animation) show up in the ' +
       'editor right away, with the user’s unsaved edits kept on top – just edit the files, no need to open them again. ' +
-      'The file can be a .css file or an .html file with <style> blocks.',
+      'The file can be a .css file or an .html file with <style> blocks. Pass `labels` too: a readable name for every animated element, so ' +
+      'the timeline doesn’t show the user five layers called "span".',
     inputSchema: {
       file: z.string().describe('Path to the .css or .html file containing the @keyframes (absolute, or relative to the working directory)'),
       animation: z.string().optional().describe('Name of the @keyframes to select. Defaults to the first one in the file.'),
       preview: z.string().optional().describe('HTML page to preview on (for .css files). Defaults to an .html next to the CSS that links it, else a demo box.'),
       extra_files: z.array(z.string()).optional().describe('Additional files the preview page needs (other CSS, scripts). Stylesheets/scripts linked relatively by the page are included automatically.'),
       session: z.string().optional().describe('Existing session id to reuse (the open tab switches to the new content).'),
+      labels: labelSchema.optional(),
     },
   },
   async (args) => {
@@ -205,13 +217,13 @@ server.registerTool(
 );
 
 /** Uploads a file (plus its preview page and what that links) to anni and opens the editor. Shared by the tool and `anni-mcp open`. */
-async function openAnimation({ file, animation, preview, extra_files = [], session }) {
+async function openAnimation({ file, animation, preview, extra_files = [], session, labels }) {
   const abs = path.resolve(file);
   if (!fs.existsSync(abs)) throw new Error(`File not found: ${abs}`);
   const prev = /\.html?$/i.test(abs) ? abs : preview ? path.resolve(preview) : findPreviewFor(abs);
   const b = bundle([abs, ...(prev ? [prev, ...linkedAssets(prev)] : []), ...extra_files]);
   const { files, rel } = b;
-  const r = await api('POST', '/api/sessions', { files, file: rel(abs), animation, preview: prev ? rel(prev) : undefined, session, auth: true, ownerName: ownerName() }, tokenOf(session));
+  const r = await api('POST', '/api/sessions', { files, file: rel(abs), animation, preview: prev ? rel(prev) : undefined, session, labels, auth: true, ownerName: ownerName() }, tokenOf(session));
   const token = r.token || tokenOf(session);
   const local = Object.fromEntries(b.abs.map((p) => [rel(p), p]));
   const uploaded = Object.fromEntries(files.filter((f) => !f.encoding).map((f) => [f.path, f.content]));
@@ -233,6 +245,8 @@ async function openAnimation({ file, animation, preview, extra_files = [], sessi
     '',
     'Animations in this file:',
     r.animations.map(usageLine).join('\n'),
+    '',
+    r.labels?.length ? `Layer labels: ${r.labels.length}.` : 'No layer labels: the timeline names each layer after its element. Name them with set_layer_labels (one readable name per animated element).',
   ];
   return { r, lines };
 }
@@ -657,6 +671,30 @@ server.registerTool(
       if (!session) throw new Error('No session open – call open_animation first');
       const state = (await api('GET', `/api/sessions/${session}/state`, undefined, tokenOf(session))).text;
       return text([state, syncNote(sessions.get(session))].filter(Boolean).join('\n\n'));
+    } catch (e) {
+      return fail(e);
+    }
+  },
+);
+
+server.registerTool(
+  'set_layer_labels',
+  {
+    title: 'Name the timeline layers in anni',
+    description:
+      'Gives the layers on anni’s timeline readable names – only in anni, your files stay as they are. Entries are merged into the session’s ' +
+      'labels (same selector + animation replaces, an empty label removes); the open editor shows them at once. The user can rename layers ' +
+      'too (double-click); get_animation_state lists the current labels.',
+    inputSchema: {
+      session: z.string().optional().describe('Session id (defaults to the last opened one)'),
+      labels: labelSchema,
+    },
+  },
+  async ({ session = lastSession, labels }) => {
+    try {
+      if (!session) throw new Error('No session open – call open_animation first');
+      const r = await api('POST', `/api/sessions/${session}/labels`, { labels }, tokenOf(session));
+      return text(`Layer labels set (${r.labels.length} in total)${r.clients ? ' – the open editor shows them now' : ''}. They only name layers in anni; your files are unchanged.`);
     } catch (e) {
       return fail(e);
     }
