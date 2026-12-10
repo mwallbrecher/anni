@@ -803,7 +803,7 @@ button.primary { color: var(--offwhite); }
 .access-pop li { display: flex; align-items: center; gap: 6px; }
 .access-pop li .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .access-pop p { margin: 4px 0; font-size: 11px; }
-.access-pop .field input { width: 100%; }
+.access-pop .field :is(input, select) { width: 100%; }
 .access-pop .share { width: 100%; margin-top: 14px; }
 .access-bar { background: var(--accent-soft); border-bottom-color: rgba(233, 113, 48, 0.4); color: var(--peach); }
 .access-bar b { color: var(--bright); font-weight: 600; }

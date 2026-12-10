@@ -5,6 +5,7 @@ import { editorAsset, isEditorAsset, versionOf } from './assets.js';
 import { changeMarkdown, changeSummary, cssChanges, lineDiff } from '../src/changes.js';
 import { EXAMPLE_SESSION } from '../web/example.js';
 import { labelsText, mergeLabels } from '../src/labels.js';
+import { accessText, cleanSettings, DEFAULT_KEEP_DAYS, MODES } from '../src/access.js';
 
 const STYLE_OPEN_RE = /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi;
 export const MIME = {
@@ -34,7 +35,8 @@ const MAX_FILE = 1.5 * 1024 * 1024; // per uploaded file (storage values are cap
 const MAX_TOTAL = 24 * 1024 * 1024;
 const MAX_FILES = 300;
 const MAX_CONTROLS = 400;
-const TTL_MS = 7 * 24 * 60 * 60 * 1000; // a session is wiped after a week without activity
+const DAY_MS = 24 * 60 * 60 * 1000; // a session is wiped keepDays (default 7) after its last activity
+const CLOSED_MARK_MS = DEFAULT_KEEP_DAYS * DAY_MS; // how long a closed session's link still says so
 const LIVE_PUSH_MAX = 512 * 1024; // live state larger than this isn't pushed; watching tabs fetch it instead
 
 const NOINDEX = { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' };
@@ -50,7 +52,6 @@ export const ext = (p) => (p.match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
  * else watches and can start their own copy. Sessions from before this, or from a sidecar that doesn't send
  * tokens, have no owner yet: the first browser that opens them claims them, and their agent API stays open.
  */
-const MODES = ['public', 'request', 'locked'];
 const EDIT_TIMEOUT_MS = 15000;
 const toB64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 export const newToken = () => toB64url(crypto.getRandomValues(new Uint8Array(24)));
@@ -199,13 +200,59 @@ export class AnniSession {
       editor: this.editorFor(who),
       mode: this.mode(),
       owner: this.meta.owner?.name || null,
-      ...(who.isOwner ? { requests: guests.filter((g) => g.status === 'pending'), allowed: guests.filter((g) => g.status === 'approved'), proposals: this.meta.proposals || [], rev: this.meta.rev, deliveredRev: this.meta.deliveredRev || 0 } : {}),
+      ...(who.isOwner ? { keepDays: this.meta.keepDays || DEFAULT_KEEP_DAYS, expiresAt: this.meta.expiresAt || null, requests: guests.filter((g) => g.status === 'pending'), allowed: guests.filter((g) => g.status === 'approved'), proposals: this.meta.proposals || [], rev: this.meta.rev, deliveredRev: this.meta.deliveredRev || 0 } : {}),
     };
   }
 
   /** What a browser without access learns: the mode, whose it is, and how its own request stands. */
   lockedInfo(who) {
     return { mode: this.mode(), owner: this.meta.owner?.name || null, request: who.guest?.status || null };
+  }
+
+  /** Access as the agent sees it (it acts for the owner). */
+  agentAccess() {
+    if (!this.meta || this.meta.example) return null;
+    const guests = Object.entries(this.meta.guests || {}).map(([id, g]) => ({ id, name: g.name, note: g.note || '', status: g.status }));
+    return {
+      mode: this.mode(),
+      keepDays: this.meta.keepDays || DEFAULT_KEEP_DAYS,
+      expiresAt: this.meta.expiresAt || null,
+      requests: guests.filter((g) => g.status === 'pending'),
+      allowed: guests.filter((g) => g.status === 'approved'),
+    };
+  }
+
+  /** A guest named by the agent: their id (or its first 8+ characters) or their name, which must be unambiguous. */
+  findGuest(ref) {
+    const r = String(ref ?? '').trim().toLowerCase();
+    const hits = Object.entries(this.meta.guests || {}).filter(([id, g]) => id === r || (r.length >= 8 && id.startsWith(r)) || (g.name || '').toLowerCase() === r);
+    if (!r || !hits.length) throw new Error(`Nobody called "${ref}" asked for access to this session`);
+    if (hits.length > 1) throw new Error(`Several people are called "${ref}" – pass the id instead: ${hits.map(([id, g]) => `${g.name} (${id.slice(0, 12)}, ${g.status})`).join(', ')}`);
+    return hits[0][0];
+  }
+
+  /**
+   * The agent changes access (set_session_access, or open_animation with access / keep_days). Only with the owner
+   * token: a session a browser claimed, or one from a sidecar without tokens, is changed in the editor.
+   */
+  async setAccess({ access, keepDays, allow = [], decline = [] } = {}, who) {
+    if (!this.meta) throw new Error('No session open');
+    if (this.meta.example || !who.isOwner) throw new Error('Only the owner token of this session can change who may open it – the owner can still do it from the lock button in the editor');
+    if (!Array.isArray(allow) || !Array.isArray(decline)) throw new Error('allow and decline must be lists of names');
+    const settings = cleanSettings({ access, keepDays });
+    const allowIds = allow.map((x) => this.findGuest(x));
+    const declineIds = decline.map((x) => this.findGuest(x));
+    Object.assign(this.meta, settings);
+    const guests = { ...this.meta.guests };
+    for (const id of allowIds) guests[id] = { ...guests[id], status: 'approved' };
+    for (const id of declineIds) {
+      if (guests[id].status === 'approved') delete guests[id]; // removes their access; they may ask again
+      else guests[id] = { ...guests[id], status: 'denied' };
+    }
+    this.meta.guests = guests;
+    await this.persist();
+    this.broadcast('access', {}); // viewers may have just lost (or got) access; the owner's tabs show the new settings
+    return { access: this.agentAccess(), clients: this.ctx.getWebSockets().length };
   }
 
   /* ---------- exporting changes from a copy (proposals) ---------- */
@@ -266,7 +313,7 @@ export class AnniSession {
 
   /** owner / access / guests survive the agent re-opening the session with new files. */
   carryAccess(prev) {
-    return prev ? { owner: prev.owner, access: prev.access, guests: prev.guests, forkOf: prev.forkOf, proposals: prev.proposals, id: prev.id, url: prev.url } : {};
+    return prev ? { owner: prev.owner, access: prev.access, keepDays: prev.keepDays, guests: prev.guests, forkOf: prev.forkOf, proposals: prev.proposals, id: prev.id, url: prev.url } : {};
   }
 
   /** Files and setup of this session, for "Edit a copy". */
@@ -280,10 +327,15 @@ export class AnniSession {
     return { files, file: this.meta.file, preview: this.meta.preview, animation: this.meta.animation, labels: this.meta.labels, rev: this.meta.rev, owner: this.meta.owner?.name || null };
   }
 
-  /** Expiry: every open/save pushes the alarm out; when it fires the session is deleted entirely. The example stays. */
+  /**
+   * Expiry: every open/save/settings change pushes the alarm out by the session's keepDays (the owner or their
+   * agent sets them, default 7); when it fires the session is deleted entirely. The example stays.
+   */
   async touch() {
-    if (this.meta?.example) await this.ctx.storage.deleteAlarm();
-    else await this.ctx.storage.setAlarm(Date.now() + TTL_MS);
+    if (this.meta?.example) return this.ctx.storage.deleteAlarm();
+    const at = Date.now() + (this.meta?.keepDays || DEFAULT_KEEP_DAYS) * DAY_MS;
+    if (this.meta) this.meta.expiresAt = at;
+    await this.ctx.storage.setAlarm(at);
   }
 
   async alarm() {
@@ -316,7 +368,7 @@ export class AnniSession {
     await this.ctx.storage.deleteAll();
     this.closedAt = Date.now();
     await this.ctx.storage.put('closed', { at: this.closedAt });
-    await this.ctx.storage.setAlarm(Date.now() + TTL_MS);
+    await this.ctx.storage.setAlarm(Date.now() + CLOSED_MARK_MS);
   }
 
   /** The agent received the latest save (wait_for_save returned it). */
@@ -434,7 +486,7 @@ body { display: grid !important; place-items: center !important; background: tra
    * Agent opens (or re-opens) the session. A new session started by a client that handles tokens (`auth`)
    * gets an owner token, returned once; it starts in request mode. Re-opening keeps owner, mode and guests.
    */
-  async open(body) {
+  async open(body, who) {
     if (this.closedAt) {
       await this.ctx.storage.delete('closed'); // the agent opens this id again: a new session
       this.closedAt = null;
@@ -444,8 +496,11 @@ body { display: grid !important; place-items: center !important; background: tra
     let token = null;
     if (body.id) access.id = body.id; // own id and link, for proposals sent to the session it was copied from
     if (body.url) access.url = body.url;
+    const settings = cleanSettings({ access: body.access, keepDays: body.keepDays });
+    if (!fresh && Object.keys(settings).length && !who?.isOwner) throw new Error('Only the owner token of this session can change who may open it or how long it is kept');
+    Object.assign(access, settings);
     if (fresh) {
-      access.access = 'request';
+      access.access = settings.access || 'request';
       // A copy ("Edit a copy"): where it came from, and the state it started from, to export changes against.
       if (body.forkOf) access.forkOf = { session: body.forkOf.session, rev: body.forkOf.rev, owner: cleanName(body.forkOf.owner), at: Date.now() };
       if (body.auth) {
@@ -455,7 +510,7 @@ body { display: grid !important; place-items: center !important; background: tra
     }
     const r = await this.openFiles(body, access);
     if (fresh && body.forkOf && body.base) await this.ctx.storage.put('base', body.base);
-    return token ? { ...r, token } : r;
+    return { ...r, ...(token ? { token } : {}), access: this.agentAccess() };
   }
 
   async openFiles({ files = [], file, preview, animation, schema, title, labels }, access) {
@@ -657,10 +712,12 @@ body { display: grid !important; place-items: center !important; background: tra
       // from the agent require it; older ones stay open so their sidecars keep working.
       if (url.pathname.startsWith('/internal/')) {
         if (this.meta?.owner?.api && !who.isOwner) return json({ error: 'This anni session belongs to someone else (owner token missing or wrong)' }, 403);
-        if (route === 'POST /internal/open') return json(await this.open(await request.json()));
+        if (route === 'POST /internal/open') return json(await this.open(await request.json(), who));
         if (route === 'POST /internal/update') return json(await this.updateFiles((await request.json()).files || []));
         if (route === 'POST /internal/labels') return json(await this.setLabels((await request.json()).labels));
-        if (route === 'GET /internal/state') return json({ text: this.closedAt && !this.meta ? 'The user closed this anni session; everything in it was deleted.' : this.stateText(), dirty: this.dirty, hasSession: !!this.meta, closed: !this.meta && !!this.closedAt, rev: this.meta?.rev || 0 });
+        if (route === 'POST /internal/access') return json(await this.setAccess(await request.json(), who));
+        // The agent acts for the owner, so its state also says who may watch and who asks (viewers' /api/state doesn't).
+        if (route === 'GET /internal/state') return json({ text: this.closedAt && !this.meta ? 'The user closed this anni session; everything in it was deleted.' : [this.stateText(), accessText(this.agentAccess())].filter(Boolean).join('\n\n'), dirty: this.dirty, hasSession: !!this.meta, closed: !this.meta && !!this.closedAt, rev: this.meta?.rev || 0 });
         if (route === 'GET /internal/wait') {
           const since = Number(url.searchParams.get('since') || 0);
           const timeout = Math.min(Number(url.searchParams.get('timeout') || 45000), 55000); // MCP clients give up at 60 s
@@ -773,12 +830,14 @@ body { display: grid !important; place-items: center !important; background: tra
       }
 
       // Owner-only settings.
-      if (['/api/access', '/api/answer', '/api/revoke', '/api/name', '/api/take'].includes(url.pathname)) {
+      if (['/api/access', '/api/keep', '/api/answer', '/api/revoke', '/api/name', '/api/take'].includes(url.pathname)) {
         if (!who.isOwner) return json({ error: 'Only the owner can do this' }, 403);
         const body = request.method === 'POST' ? await request.json() : {};
         if (url.pathname === '/api/access') {
           if (!MODES.includes(body.mode)) return json({ error: 'Unknown mode' }, 400);
           this.meta.access = body.mode;
+        } else if (url.pathname === '/api/keep') {
+          Object.assign(this.meta, cleanSettings({ keepDays: body.days }));
         } else if (url.pathname === '/api/answer') {
           const g = this.meta.guests?.[body.guest];
           if (!g) return json({ error: 'No such request' }, 404);

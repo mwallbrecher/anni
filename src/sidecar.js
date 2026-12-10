@@ -10,6 +10,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { describe, loadModel, usageLine } from './css.js';
+import { ACCESS_DESCRIPTION, accessLine, accessText, KEEP_DESCRIPTION, MAX_KEEP_DAYS, MODES, SET_ACCESS_DESCRIPTION } from './access.js';
 import { LABELS_DESCRIPTION } from './labels.js';
 import { openBrowser } from './server.js';
 import { WAIT_DESCRIPTION, waitSeconds } from './wait.js';
@@ -30,6 +31,17 @@ const labelSchema = z
   )
   .describe(LABELS_DESCRIPTION);
 const fail = (e) => ({ ...text(`Error: ${e.message}`), isError: true });
+const accessOptions = {
+  access: z.enum(MODES).optional().describe(ACCESS_DESCRIPTION),
+  keep_days: z.number().int().min(1).max(MAX_KEEP_DAYS).optional().describe(KEEP_DESCRIPTION),
+};
+/** What the link the tool prints does for others, by access mode. */
+const othersNote = (access) =>
+  access?.mode === 'public'
+    ? 'The session is public: anyone with the link above watches.'
+    : access?.mode === 'locked'
+      ? 'The session is locked: nobody else gets in with the link above.'
+      : 'Others who get the link above have to ask for access.';
 
 // MCP clients drop a request after 60 s. A wait asks anni for at most WAIT_MAX_S (50 s), so 55 s leaves room for the
 // round trip; if anni.run still hasn't answered, the call ends here instead of the client killing it.
@@ -197,6 +209,7 @@ server.registerTool(
       extra_files: z.array(z.string()).optional().describe('Additional files the preview page needs (other CSS, scripts). Stylesheets/scripts linked relatively by the page are included automatically.'),
       session: z.string().optional().describe('Existing session id to reuse (the open tab switches to the new content).'),
       labels: labelSchema.optional(),
+      ...accessOptions,
     },
   },
   async (args) => {
@@ -217,13 +230,13 @@ server.registerTool(
 );
 
 /** Uploads a file (plus its preview page and what that links) to anni and opens the editor. Shared by the tool and `anni-mcp open`. */
-async function openAnimation({ file, animation, preview, extra_files = [], session, labels }) {
+async function openAnimation({ file, animation, preview, extra_files = [], session, labels, access, keep_days }) {
   const abs = path.resolve(file);
   if (!fs.existsSync(abs)) throw new Error(`File not found: ${abs}`);
   const prev = /\.html?$/i.test(abs) ? abs : preview ? path.resolve(preview) : findPreviewFor(abs);
   const b = bundle([abs, ...(prev ? [prev, ...linkedAssets(prev)] : []), ...extra_files]);
   const { files, rel } = b;
-  const r = await api('POST', '/api/sessions', { files, file: rel(abs), animation, preview: prev ? rel(prev) : undefined, session, labels, auth: true, ownerName: ownerName() }, tokenOf(session));
+  const r = await api('POST', '/api/sessions', { files, file: rel(abs), animation, preview: prev ? rel(prev) : undefined, session, labels, access, keepDays: keep_days, auth: true, ownerName: ownerName() }, tokenOf(session));
   const token = r.token || tokenOf(session);
   const local = Object.fromEntries(b.abs.map((p) => [rel(p), p]));
   const uploaded = Object.fromEntries(files.filter((f) => !f.encoding).map((f) => [f.path, f.content]));
@@ -238,10 +251,11 @@ async function openAnimation({ file, animation, preview, extra_files = [], sessi
     r.clients
       ? 'The editor tab that was already open switched to it.'
       : browser
-        ? "Opened it in the user's browser as the owner. Others who get the link above have to ask for access."
+        ? `Opened it in the user's browser as the owner. ${othersNote(r.access)}`
         : `No browser tab opened (ANNI_NO_BROWSER) – the user opens this owner link: ${ownerLink(r.url, token)}`,
     `Preview: ${prev ?? 'demo box (no HTML page found)'} · uploaded ${files.length} file${files.length > 1 ? 's' : ''}${r.skipped?.length ? ` · skipped (too large): ${r.skipped.join(', ')}` : ''}`,
     `Session: ${r.session}`,
+    ...(r.access ? [accessLine(r.access)] : []),
     '',
     'Animations in this file:',
     r.animations.map(usageLine).join('\n'),
@@ -584,14 +598,15 @@ server.registerTool(
       files: z.array(z.string()).optional().describe('Local paths: the preview page and what it links (stylesheets, scripts, images)'),
       preview: z.string().optional().describe('Local path of the HTML page to show (defaults to the first .html in files)'),
       session: z.string().optional().describe('Existing session id to update in place'),
+      ...accessOptions,
     },
   },
-  async ({ schema, files = [], preview, session }) => {
+  async ({ schema, files = [], preview, session, access, keep_days }) => {
     try {
       const prev = preview ? path.resolve(preview) : files.map((p) => path.resolve(p)).find((p) => /\.html?$/i.test(p)) || null;
       const all = [...files, ...(prev ? [prev, ...linkedAssets(prev)] : [])];
       const b = bundle(all);
-      const r = await api('POST', '/api/sessions', { files: b.files, preview: prev ? b.rel(prev) : undefined, schema, title: schema.title, session, auth: true, ownerName: ownerName() }, tokenOf(session));
+      const r = await api('POST', '/api/sessions', { files: b.files, preview: prev ? b.rel(prev) : undefined, schema, title: schema.title, session, access, keepDays: keep_days, auth: true, ownerName: ownerName() }, tokenOf(session));
       const token = r.token || tokenOf(session);
       sessions.set(r.session, { kind: 'schema', cwd: process.cwd(), rev: r.rev, token });
       lastSession = r.session;
@@ -603,10 +618,11 @@ server.registerTool(
           r.clients
             ? 'The editor tab that was already open switched to it.'
             : browser
-              ? "Opened it in the user's browser as the owner. Others who get the link above have to ask for access."
+              ? `Opened it in the user's browser as the owner. ${othersNote(r.access)}`
               : `No browser tab opened (ANNI_NO_BROWSER) – the user opens this owner link: ${ownerLink(r.url, token)}`,
           `Preview: ${prev ?? 'none – controls only'}${b.files.length ? ` · uploaded ${b.files.length} file${b.files.length > 1 ? 's' : ''}` : ''}`,
           `Session: ${r.session}`,
+          ...(r.access ? [accessLine(r.access)] : []),
           '',
           'Next: call wait_for_changes. When the user saves it applies the source wires to your files and returns the diffs.',
         ].join('\n'),
@@ -695,6 +711,29 @@ server.registerTool(
       if (!session) throw new Error('No session open – call open_animation first');
       const r = await api('POST', `/api/sessions/${session}/labels`, { labels }, tokenOf(session));
       return text(`Layer labels set (${r.labels.length} in total)${r.clients ? ' – the open editor shows them now' : ''}. They only name layers in anni; your files are unchanged.`);
+    } catch (e) {
+      return fail(e);
+    }
+  },
+);
+
+server.registerTool(
+  'set_session_access',
+  {
+    title: 'Share an anni session or keep it longer',
+    description: SET_ACCESS_DESCRIPTION,
+    inputSchema: {
+      session: z.string().optional().describe('Session id (defaults to the last opened one)'),
+      ...accessOptions,
+      allow: z.array(z.string()).optional().describe('People whose access request to allow (name or id)'),
+      decline: z.array(z.string()).optional().describe('People whose request to decline, or whose access to remove (name or id)'),
+    },
+  },
+  async ({ session = lastSession, access, keep_days, allow, decline }) => {
+    try {
+      if (!session) throw new Error('No session open – call open_animation first');
+      const r = await api('POST', `/api/sessions/${session}/access`, { access, keepDays: keep_days, allow, decline }, tokenOf(session));
+      return text([`Session access updated${r.clients ? ' – open tabs show it now' : ''}.`, accessText(r.access)].join('\n'));
     } catch (e) {
       return fail(e);
     }

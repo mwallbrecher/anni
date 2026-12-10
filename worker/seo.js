@@ -34,7 +34,7 @@ const FAQ = [
   ['What is anni?', 'An editor for the CSS animations that already live in your project. Your coding agent opens them in anni over MCP, you tune keyframes, timing and easing on a timeline over your real page, and the agent writes the result back to your files. It is not a standalone animation app.'],
   ['Why not just prompt the agent?', 'Describing easing and timing in English takes round after round of re-prompts. In anni you drag the keyframes until the motion feels right, and the agent writes exactly that – with zero re-prompts and a few hundred tokens per session.'],
   ['Which agents work with anni?', 'Any MCP client: Claude Code, Codex, Cursor and others, either through the anni-mcp sidecar from npm or the remote Streamable HTTP endpoint.'],
-  ['Where are my files stored?', 'Each session is its own Cloudflare Durable Object with its own storage, on its own subdomain with an unguessable id. Only the owner edits. Everything is deleted 7 days after the last activity, or right away when the session is closed. Local mode keeps everything on your machine.'],
+  ['Where are my files stored?', 'Each session is its own Cloudflare Durable Object with its own storage, on its own subdomain with an unguessable id. Only the owner edits. Everything is deleted 7 days after the last activity (the owner can pick 1 to 30), or right away when the session is closed. Local mode keeps everything on your machine.'],
 ];
 
 /** Tags for the root page's <head>. */
@@ -168,6 +168,8 @@ link. If you don't, either:
    - \`GET ${origin}/api/sessions/<session>/wait?since=<rev>&timeout=55000\` with the header \`x-anni-owner: <token>\` waits for a save
      (start with \`since=0\`). When \`saved\` is true, write each of \`files[]\` (\`path\`, \`content\`) back to the project and wait
      again with the new \`rev\`; when it is false, wait again.
+   - Only if the user asks to share it or keep it longer: \`POST ${origin}/api/sessions/<session>/access\` with the token header and
+     \`{ "access": "public" | "request" | "locked", "keepDays": 1–30, "allow": ["name"], "decline": ["name"] }\` (each optional; also accepted when opening).
 
 Don't switch to local mode on your own: it is for users who ask to keep their files off the internet.
 
@@ -177,6 +179,9 @@ Don't switch to local mode on your own: it is for users who ask to keep their fi
 - \`wait_for_save(session?)\`: waits for the user to press Save; the sidecar writes the file and returns a short diff.
 - \`get_animation_state(session?)\`: the current animation as CSS, including unsaved edits.
 - \`list_animations(file)\`: every @keyframes in a file with its timing.
+- \`set_layer_labels(labels, session?)\`: readable names for the timeline layers (only in anni, never in the files).
+- \`set_session_access(access?, keep_days?, allow?, decline?, session?)\`: only when the user asks – make the session public, request-only or locked,
+  keep it 1–30 days after its last activity (default 7), allow or decline people asking for access. \`open_animation\` takes \`access\` and \`keep_days\` too.
 - \`present(schema, files?, preview?)\` and \`wait_for_changes(session?)\`: any values from code (lengths, colours, numbers, text) as live controls, written back on Save.
 - \`snapshot_page(url)\`: a route of a running app as static files, so the preview is the real page.
 - \`get_proposals(session?)\`: change sets that others exported from a copy of the session.

@@ -44,8 +44,9 @@ The model only passes **file paths**; the sidecar reads and uploads the files to
 HTML page and the stylesheets/scripts it links), opens the browser tab, and when you hit **Save** it writes the
 edited file back to disk and hands the model a short diff. File contents never travel through the model's
 context, so a whole editing session costs a few hundred tokens, and every drag in between costs none.
-Tools: `open_animation(file, animation?, preview?, extra_files?, session?, labels?)`, `wait_for_save(session?)`,
-`get_animation_state(session?)`, `set_layer_labels(labels, session?)`, `list_animations(file)`, plus `present` / `wait_for_changes` (below) and
+Tools: `open_animation(file, animation?, preview?, extra_files?, session?, labels?, access?, keep_days?)`, `wait_for_save(session?)`,
+`get_animation_state(session?)`, `set_layer_labels(labels, session?)`, `set_session_access(access?, keep_days?, allow?, decline?, session?)`,
+`list_animations(file)`, plus `present` / `wait_for_changes` (below) and
 `snapshot_page(url)`, which fetches a route of a *running* app – dev server, staging, anything – into static files
 (page, stylesheets, fonts, images; scripts stripped) so the preview is the real page. `ANNI_URL` points the sidecar at a
 self-hosted instance. Each wait ends after at most 50 s and every call to anni.run is capped at 55 s, so a call never
@@ -87,7 +88,8 @@ with a source wire to your files and returns the diffs; changes without one are 
 endpoint the agent receives `{id, from, to, source}` and applies them itself.
 
 Sessions are unguessable ids; there are no accounts. A session – the files you opened included – is wiped
-**7 days after its last activity**. Uploads are capped (1.5 MB per file, 24 MB per session, 300 files). The HTTP API
+**7 days after its last activity** (opening, saving, changing settings); the owner picks 1–30 days in the lock menu, or the
+agent passes `keep_days`. Uploads are capped (1.5 MB per file, 24 MB per session, 300 files). The HTTP API
 the sidecar uses is plain JSON: `POST /api/sessions` (`auth: true` returns an owner token), then
 `GET /api/sessions/<id>/wait?since=&timeout=` and `GET /api/sessions/<id>/state` with the token as `x-anni-owner`.
 
@@ -100,6 +102,12 @@ From the lock button in the top bar the owner picks who else may open the plain 
   declines from the top bar and can remove people again.
 - **Public** – anyone with the link watches.
 - **Locked** – no new people; nobody can ask.
+
+The agent holds the owner token, so it can do the same when the user asks ("make it public", "keep it for a month",
+"let Lena in"): `access` and `keep_days` on `open_animation` / `present`, or `set_session_access` later, which also allows or
+declines requests by name. `get_animation_state` tells it the mode, the expiry and who is asking. New sessions still start in
+Request mode, and the tool descriptions tell the agent never to make one public on its own. Sessions a browser claimed
+(no agent token) are only changed in the editor.
 
 Only the owner edits, from one tab at a time (another tab of theirs can take over). Everybody else watches live and
 can **Edit a copy**: a new session with the same files (as last saved) that they own. A copy remembers the revision it

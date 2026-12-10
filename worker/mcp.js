@@ -4,6 +4,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { describe, kindOf, modelFromText } from '../src/css.js';
+import { ACCESS_DESCRIPTION, accessLine, accessText, KEEP_DESCRIPTION, MAX_KEEP_DAYS, MODES, SET_ACCESS_DESCRIPTION } from '../src/access.js';
 import { LABELS_DESCRIPTION } from '../src/labels.js';
 import { WAIT_DESCRIPTION, waitSeconds } from '../src/wait.js';
 import { versionOf } from './assets.js';
@@ -47,13 +48,13 @@ export const isSessionId = (s) => typeof s === 'string' && /^[a-z0-9]{8,32}$/.te
  * uses. With `auth` a new session gets an owner token (returned once as `token`); updating an owned session
  * needs that token.
  */
-export async function openSession(env, origin, { files = [], file, animation, preview, session, schema, title, labels, auth, ownerName, forkOf, base }, token) {
+export async function openSession(env, origin, { files = [], file, animation, preview, session, schema, title, labels, access, keepDays, auth, ownerName, forkOf, base }, token) {
   if (!Array.isArray(files)) throw new Error('files must be an array');
   if (!schema && (!files.length || typeof file !== 'string')) throw new Error('files[] and file are required');
   if (session === EXAMPLE_ID) throw new Error('The shared example session cannot be replaced – open a new session');
   const id = isSessionId(session) ? session : newId();
   const url = sessionUrl(env, origin, id);
-  const r = await call(env, id, '/internal/open', { files, file, animation, preview, schema, title, labels, auth, ownerName, forkOf, base, id, url }, token);
+  const r = await call(env, id, '/internal/open', { files, file, animation, preview, schema, title, labels, access, keepDays, auth, ownerName, forkOf, base, id, url }, token);
   return { ...r, session: id, url };
 }
 
@@ -69,6 +70,22 @@ export function updateNote(r) {
     .filter(Boolean)
     .join('\n');
 }
+
+/** What the plain link does for others, by access mode. */
+export function othersLink(url, access) {
+  if (access?.mode === 'public') return `Link anyone can open to watch (the session is public): ${url}`;
+  if (access?.mode === 'locked') return `Plain link (the session is locked – nobody else gets in): ${url}`;
+  return `Link others can use to ask for access: ${url}`;
+}
+
+/** Access options shared by open_animation and present. */
+export const accessOptions = {
+  access: z.enum(MODES).optional().describe(ACCESS_DESCRIPTION),
+  keep_days: z.number().int().min(1).max(MAX_KEEP_DAYS).optional().describe(KEEP_DESCRIPTION),
+};
+
+/** What set_session_access tells the agent. */
+export const accessNote = (r) => [`Session access updated${r.clients ? ' – open tabs show it now' : ''}.`, accessText(r.access)].join('\n');
 
 /** The link that makes its opener the owner: the token rides in the #fragment, which never reaches a server. */
 export const ownerLink = (url, token) => (token ? `${url}#owner=${encodeURIComponent(token)}` : url);
@@ -152,11 +169,12 @@ export function createServer(env, origin) {
         token: z.string().optional().describe('Owner token of that session (from the first open_animation result)'),
         owner_name: z.string().optional().describe("The user's name, shown to people who ask for access (e.g. from git config user.name)"),
         labels: labelSchema.optional(),
+        ...accessOptions,
       }),
     },
-    async ({ files, file, animation, preview, session, token, owner_name, labels }) => {
+    async ({ files, file, animation, preview, session, token, owner_name, labels, access, keep_days }) => {
       try {
-        const r = await openSession(env, origin, { files, file, animation, preview, session, labels, auth: true, ownerName: owner_name }, token);
+        const r = await openSession(env, origin, { files, file, animation, preview, session, labels, access, keepDays: keep_days, auth: true, ownerName: owner_name }, token);
         const id = r.session;
         const owner = r.token || token;
         const list = r.animations
@@ -168,9 +186,10 @@ export function createServer(env, origin) {
             `Session: ${id}`,
             ...(r.token ? [`Owner token (keep it for later calls on this session): ${r.token}`] : []),
             `Link for the user (makes their browser the owner – give it only to them): ${ownerLink(r.url, owner)}`,
-            `Link others can use to ask for access: ${r.url}`,
+            othersLink(r.url, r.access),
             r.clients ? 'An editor tab is already open on this session and switched to it.' : 'Ask the user to open the link.',
             `Preview: ${r.preview ?? 'demo box (no HTML page among the files)'}`,
+            accessLine(r.access),
             '',
             'Animations in this file:',
             list,
@@ -242,11 +261,12 @@ export function createServer(env, origin) {
         session: z.string().optional().describe('Existing session id to update in place'),
         token: z.string().optional().describe('Owner token of that session (from the first present result)'),
         owner_name: z.string().optional().describe("The user's name, shown to people who ask for access"),
+        ...accessOptions,
       }),
     },
-    async ({ schema, files = [], preview, session, token, owner_name }) => {
+    async ({ schema, files = [], preview, session, token, owner_name, access, keep_days }) => {
       try {
-        const r = await openSession(env, origin, { files, preview, session, schema, title: schema.title, auth: true, ownerName: owner_name }, token);
+        const r = await openSession(env, origin, { files, preview, session, schema, title: schema.title, access, keepDays: keep_days, auth: true, ownerName: owner_name }, token);
         const owner = r.token || token;
         return text(
           [
@@ -254,9 +274,10 @@ export function createServer(env, origin) {
             `Session: ${r.session}`,
             ...(r.token ? [`Owner token (keep it for later calls on this session): ${r.token}`] : []),
             `Link for the user (makes their browser the owner – give it only to them): ${ownerLink(r.url, owner)}`,
-            `Link others can use to ask for access: ${r.url}`,
+            othersLink(r.url, r.access),
             r.clients ? 'An editor tab is already open on this session and switched to it.' : 'Ask the user to open the link.',
             `Preview: ${r.preview ?? 'none – controls only'}`,
+            accessLine(r.access),
             '',
             `Next: call wait_for_changes with session "${r.session}"${owner ? ' and the token' : ''}; apply the returned changes to the code using each change's source wire.`,
           ].join('\n'),
@@ -352,6 +373,28 @@ export function createServer(env, origin) {
     async ({ session, token, labels }) => {
       try {
         return text(labelsNote(await call(env, session, '/internal/labels', { labels }, token)));
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    'set_session_access',
+    {
+      title: 'Share an anni session or keep it longer',
+      description: SET_ACCESS_DESCRIPTION,
+      inputSchema: z.object({
+        session: z.string().describe('Session id from open_animation or present'),
+        token: z.string().optional().describe('Owner token of that session'),
+        ...accessOptions,
+        allow: z.array(z.string()).optional().describe('People whose access request to allow (name or id)'),
+        decline: z.array(z.string()).optional().describe('People whose request to decline, or whose access to remove (name or id)'),
+      }),
+    },
+    async ({ session, token, access, keep_days, allow, decline }) => {
+      try {
+        return text(accessNote(await call(env, session, '/internal/access', { access, keepDays: keep_days, allow, decline }, token)));
       } catch (e) {
         return fail(e);
       }

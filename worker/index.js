@@ -155,8 +155,8 @@ export default {
       }
     }
     // The sidecar syncs edits to the uploaded files on disk into the open session.
-    // … and names the timeline layers (set_layer_labels).
-    const um = url.pathname.match(/^\/api\/sessions\/([a-z0-9]+)\/(update|labels)$/);
+    // … names the timeline layers (set_layer_labels) and sets who may open it / how long it's kept (set_session_access).
+    const um = url.pathname.match(/^\/api\/sessions\/([a-z0-9]+)\/(update|labels|access)$/);
     if (um && request.method === 'POST') {
       if (!isSessionId(um[1])) return json({ error: 'Bad session id' }, 400);
       try {

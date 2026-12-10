@@ -1057,7 +1057,7 @@ function homeHow() {
         fact('One Durable Object per session', 'anni runs on a Cloudflare Worker. Every session is its own Durable Object with its own SQLite-backed storage: the uploaded files, the live state of the editor, the open tabs and the agent waiting for a save. Nothing is shared between sessions, and there are no accounts.'),
         fact('Its own origin', 'Each session is served from its own subdomain, ', c('<id>.anni.run'), ', with an unguessable id – an uploaded page can’t script another session. Session pages are never cached or indexed.'),
         fact('Yours, by token', 'The agent’s link carries an owner token in the ', c('#fragment'), ', which browsers never send to a server; the session stores only its SHA-256. Others with the link ask for access, unless you make the session public or lock it. Only you edit.'),
-        fact('Gone after 7 days', 'Every open and save pushes an alarm out; 7 days after the last activity the session deletes everything it stored – except the shared example, ', c(`${EXAMPLE_ID}.anni.run`), ', which stays. Closing a session deletes it right away. Uploads are capped at 1.5 MB per file and 24 MB per session.'),
+        fact('Gone after 7 days', 'Every open and save pushes an alarm out; 7 days after the last activity (or 1 to 30, as you or your agent set it) the session deletes everything it stored – except the shared example, ', c(`${EXAMPLE_ID}.anni.run`), ', which stays. Closing a session deletes it right away. Uploads are capped at 1.5 MB per file and 24 MB per session.'),
         fact('Or not on Cloudflare at all', 'Local mode runs the same editor on ', c('127.0.0.1'), ' – nothing leaves your machine. Or deploy your own instance with ', c('wrangler deploy'), ' and require a token with ', c('ANNI_TOKEN'), '.'),
       ),
     ),
@@ -1450,11 +1450,32 @@ function renderAccessPop() {
       a.mode === 'public' ? h('p', { class: 'muted' }, 'Everyone with the link, while the session is public.') : null,
       a.allowed?.length ? h('ul', {}, a.allowed.map((g) => person(g, [h('button', { onclick: () => ownerAction('/api/revoke', { guest: g.id }) }, 'Remove')]))) : a.mode !== 'public' ? h('p', { class: 'muted' }, 'Nobody else yet.') : null,
     ),
+    keepSection(a),
     h('section', {}, h('h3', {}, 'You'), h('label', { class: 'field' }, h('span', {}, 'Name'), nameInput), h('p', { class: 'muted' }, 'Shown to people who ask for access. Only you can edit; others watch and can edit a copy.')),
     h('button', { class: 'chrome-btn share', onclick: () => navigator.clipboard.writeText(shareLink).then(() => toast('Link copied – people have to ask for access unless the session is public')) }, 'Copy link'),
     h('button', { class: 'danger close-session', onclick: confirmClose }, 'Close session …'),
   ];
   pop.replaceChildren(...parts.filter(Boolean)); // replaceChildren would print a null as "null"
+}
+
+/** How long the session is kept without activity (the owner's agent can set this too, up to 30 days). */
+const KEEP_CHOICES = [1, 3, 7, 14, 30];
+function keepSection(a) {
+  if (!a.keepDays) return null; // an older session object: nothing to show yet
+  const choices = KEEP_CHOICES.includes(a.keepDays) ? KEEP_CHOICES : [...KEEP_CHOICES, a.keepDays].sort((x, y) => x - y);
+  const select = h(
+    'select',
+    { onchange: (e) => ownerAction('/api/keep', { days: Number(e.target.value) }) },
+    choices.map((d) => h('option', { value: d, selected: d === a.keepDays }, `${d} day${d === 1 ? '' : 's'}`)),
+  );
+  const until = a.expiresAt ? new Date(a.expiresAt).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : null;
+  return h(
+    'section',
+    {},
+    h('h3', {}, 'Kept'),
+    h('label', { class: 'field' }, h('span', {}, 'Delete after'), select),
+    h('p', { class: 'muted' }, `of no activity. ${until ? `Unless it’s saved or the agent reopens it, it’s deleted with its files on ${until}.` : 'Saving or the agent reopening it counts as activity.'}`),
+  );
 }
 
 function toggleAccessPop(open = !$('#access-pop')) {
